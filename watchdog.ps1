@@ -1,5 +1,5 @@
 <#
-  BlockP watchdog v6.1. Runs as SYSTEM, -Count times: -Role A, B, C, ...
+  BlockP watchdog v6.2. Runs as SYSTEM, -Count times: -Role A, B, C, ...
 
   Each instance is long-lived and, every second:
     - keeps BlockP running as the interactive user
@@ -312,22 +312,48 @@ function Register-WatchdogTask {
         -Principal $prin -Settings $set -Force -ErrorAction Stop | Out-Null
 }
 
+$schedSvc = $null
+
+function Get-RegisteredTask {
+    # One task in the root folder, through the Task Scheduler COM API: $null if it does
+    # not exist, throws on any other failure (so a hiccup is not mistaken for a deleted
+    # task). Get-ScheduledTask -TaskName goes through WMI and enumerates every task on
+    # the machine, ~2 s per call here; with six watchdogs that kept svchost (Schedule)
+    # and WmiPrvSE busy on about three cores (measured 02.12.2026).
+    param([string] $Name)
+    for ($try = 0; $try -lt 2; $try++) {
+        try {
+            if (-not $script:schedSvc) {
+                $s = New-Object -ComObject Schedule.Service
+                $s.Connect()
+                $script:schedSvc = $s
+            }
+            return $script:schedSvc.GetFolder('\').GetTask($Name)
+        } catch {
+            if ($_.Exception.HResult -eq -2147024894) { return $null }   # 0x80070002 not found
+            $script:schedSvc = $null                                     # reconnect once
+            if ($try) { throw }
+        }
+    }
+}
+
 function Confirm-WatchdogTask {
     param([string] $ForRole)
     $name = "BlockPWatchdog$ForRole"
-    $t = Get-ScheduledTask -TaskName $name
-    $ok = $t -and
-          ($t.Principal.UserId -match 'SYSTEM') -and
-          ($t.Actions.Count -eq 1) -and
-          ($t.Actions[0].Arguments -like "*$scriptPath*-Role $ForRole -Count $Count") -and
-          ($t.Triggers.Count -ge 2)
+    $t = Get-RegisteredTask $name
+    $d = if ($t) { $t.Definition }
+    $ok = $d -and
+          ($d.Principal.UserId -match 'SYSTEM|S-1-5-18') -and
+          ($d.Actions.Count -eq 1) -and
+          ($d.Actions.Item(1).Arguments -like "*$scriptPath*-Role $ForRole -Count $Count") -and
+          ($d.Triggers.Count -ge 2)
     if (-not $ok) {
         try {
             Register-WatchdogTask -ForRole $ForRole
             Send-Notice 'watchdog task removed or altered' "Scheduled task $name was deleted or changed. It has been re-registered."
         } catch { Write-Log "ERROR re-registering ${name}: $($_.Exception.Message)" }
-    } elseif ($t.State -eq 'Disabled') {
-        Enable-ScheduledTask -TaskName $name | Out-Null
+    } elseif (-not $t.Enabled) {
+        $t.Enabled = $true
         Send-Notice 'watchdog task disabled' "Scheduled task $name was disabled. It has been re-enabled."
     }
 }
@@ -336,11 +362,12 @@ function Confirm-LauncherTask {
     # BlockP.exe is requireAdministrator AND aborts (0x80000003) unless it is the
     # session owner, so "elevated, as the logged-on user" is the only thing it accepts.
     param([string] $Name, [string] $User, [switch] $AtLogon)
-    $t = Get-ScheduledTask -TaskName $Name
-    $ok = $t -and $t.Principal.UserId -and
-          ($t.Principal.UserId.Split('\')[-1] -eq $User.Split('\')[-1]) -and
-          ($t.Principal.RunLevel -eq 'Highest') -and
-          ($t.Actions.Count -ge 1) -and ($t.Actions[0].Execute -eq $exePath)
+    $t = Get-RegisteredTask $Name
+    $d = if ($t) { $t.Definition }
+    $ok = $d -and $d.Principal.UserId -and
+          ($d.Principal.UserId.Split('\')[-1] -eq $User.Split('\')[-1]) -and
+          ($d.Principal.RunLevel -eq 1) -and                  # TASK_RUNLEVEL_HIGHEST
+          ($d.Actions.Count -ge 1) -and ($d.Actions.Item(1).Path -eq $exePath)
     if (-not $ok) {
         try {
             $action = New-ScheduledTaskAction -Execute $exePath -Argument '--hidden'
@@ -358,8 +385,9 @@ function Confirm-LauncherTask {
             return $false
         }
     }
-    if ((Get-ScheduledTask -TaskName $Name).State -eq 'Disabled') {
-        Enable-ScheduledTask -TaskName $Name | Out-Null
+    $t = Get-RegisteredTask $Name
+    if ($t -and -not $t.Enabled) {
+        $t.Enabled = $true
         Write-Log "re-enabled $Name"
     }
     return $true
@@ -435,8 +463,23 @@ $pauseTicks      = New-Object 'Collections.Generic.Queue[datetime]'
 $lastInstallerAt = [datetime]::MinValue
 
 function Get-BlockPInstallers {
-    @(Get-CimInstance Win32_Process -Filter "ExecutablePath LIKE '%blockp-updater%'" |
-        Where-Object { $_.ExecutablePath -match '^[A-Za-z]:\\Users\\[^\\]+\\AppData\\Local\\blockp-updater\\' })
+    # Runs every second in every watchdog, so no WMI: a Win32_Process query took ~0.5 s
+    # and kept WmiPrvSE busy (02.12.2026). An installer can only be running if its exe is
+    # in some user's blockp-updater folder, so list those few files first and look up
+    # only processes with those names. Same output shape as before (ProcessId,
+    # ExecutablePath) for Test-UpdatePause and the tests.
+    $usersDir = if ($env:PUBLIC) { Split-Path $env:PUBLIC } else { Join-Path $env:SystemDrive 'Users' }
+    $names = @()
+    foreach ($u in [IO.Directory]::GetDirectories($usersDir)) {
+        $d = Join-Path $u 'AppData\Local\blockp-updater'
+        if (-not [IO.Directory]::Exists($d)) { continue }
+        try { $names += @([IO.Directory]::GetFiles($d, '*.exe', 'AllDirectories') | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) }) } catch { }
+    }
+    if ($names.Count -eq 0) { return @() }
+    $names = @($names | Sort-Object -Unique)
+    @(Get-Process -Name $names -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -match '^[A-Za-z]:\\Users\\[^\\]+\\AppData\\Local\\blockp-updater\\' } |
+        ForEach-Object { [pscustomobject] @{ ProcessId = $_.Id; ExecutablePath = $_.Path } })
 }
 
 function Test-GenuineInstaller {

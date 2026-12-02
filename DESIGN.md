@@ -12,6 +12,32 @@ BlockP is a plain Electron app with **no Windows service and no kernel driver**.
 `Jonas`, and `Jonas` is a local Administrator, so Task Manager kills it with no UAC prompt.
 Its built-in uninstall protection can't survive that. These scripts add the missing layers.
 
+## v6.2 — svchost CPU (02.12.2026)
+
+**Symptom:** svchost.exe was using a lot of CPU on the laptop. A 10 s sample of the six
+v6.1 watchdogs showed svchost (`Schedule` service) at ~2 cores, WmiPrvSE at ~1.1 cores and
+lsass at ~0.5 cores. The laptop has 12 logical CPUs.
+
+**Cause:** two calls that look cheap but aren't.
+
+- `Get-ScheduledTask -TaskName X` is a WMI query over `MSFT_ScheduledTask`, and it enumerates
+  every task on the machine (227 here) before it filters. It took **~2.3 s per call**, and
+  adding `-TaskPath '\'` made it slower (~5 s). The watchdogs made about 14 of these calls
+  every 5 s (each checks two tasks, and the leader also checks `BlockPStartup` twice).
+- `Test-UpdatePause` ran `Get-CimInstance Win32_Process -Filter "ExecutablePath LIKE ..."`
+  every second in every watchdog, at **~0.5 s per call**: 6 WMI process scans per second.
+
+**Fix:** `Get-RegisteredTask` asks the Task Scheduler COM API (`Schedule.Service`) for one
+task by its path: **~12 ms**. A task that is not there returns `$null`. Any other error
+throws, so a hiccup is not reported as a deleted task. `Get-BlockPInstallers` lists the exes
+in each user's `blockp-updater` folder and looks up only processes with those names:
+**~30 ms**, with no WMI. The rules and the output shape are unchanged (path regex and
+signature check). The rare paths (`Get-WatchdogProcesses`, `Get-InteractiveUser`) still use
+WMI, because only WMI has the command line and owner.
+
+Timings were measured as the non-admin user, not as SYSTEM. The installer-running case of
+the new `Get-BlockPInstallers` was not tested end to end: no setup was pending.
+
 ## v6.1 — BlockP's updater, false kill alarms, in-place upgrade (11.11.2026)
 
 **Restart loop after sign-in.** Symptom: after a sign-in BlockP kept restarting, showing its
